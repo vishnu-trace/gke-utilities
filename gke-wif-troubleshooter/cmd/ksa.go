@@ -15,8 +15,7 @@
 package cmd
 
 import (
-	"context"
-	"log"
+	"fmt"
 
 	"github.com/spf13/cobra"
 )
@@ -32,29 +31,31 @@ var ksaCmd = &cobra.Command{
 It checks for the required annotation on the KSA and the corresponding IAM binding on the associated Google Service Account (GSA).`,
 
 	Args: cobra.ExactArgs(1),
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
+		cmd.SilenceUsage = true
 		ksaName := args[0]
-		ctx := context.Background()
+		ctx := cmd.Context()
 
 		gkeClient, err := newGKEClient(ctx)
 		if err != nil {
-			log.Fatalf("❌ Failed to create GKE client: %v", err)
+			return fmt.Errorf("creating GKE client: %w", err)
 		}
 		defer gkeClient.Close()
 
 		cluster, err := getGKECluster(ctx, gkeClient, projectID, location, clusterName)
 		if err != nil {
-			log.Fatalf("❌ Failed to get GKE cluster details: %v", err)
+			return fmt.Errorf("getting GKE cluster details: %w", err)
 		}
 
 		clientset, err := getK8sClientset(cluster)
 		if err != nil {
-			log.Fatalf("❌ Failed to create Kubernetes clientset: %v", err)
+			return fmt.Errorf("creating Kubernetes clientset: %w", err)
 		}
 
-		if err := performKsaCheck(ctx, ksaNamespace, ksaName, cluster, clientset); err != nil {
-			log.Fatalf("❌ Check failed: %v", err)
+		if err := performKsaCheck(ctx, projectID, ksaNamespace, ksaName, cluster, clientset); err != nil {
+			return fmt.Errorf("checking KSA %q: %w", ksaName, err)
 		}
+		return nil
 	},
 }
 

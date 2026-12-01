@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestFetchWorkload(t *testing.T) {
@@ -311,6 +312,7 @@ func TestWorkloadNodeCheckerCheckMetadataServer(t *testing.T) {
 						Name:      "web-rs",
 						Namespace: "prod",
 						UID:       types.UID("rs-1"),
+						Labels:    map[string]string{"app": "web"},
 						OwnerReferences: []metav1.OwnerReference{
 							{Kind: "Deployment", Name: "web", UID: types.UID("deploy-1")},
 						},
@@ -359,6 +361,7 @@ func TestWorkloadNodeCheckerCheckMetadataServer(t *testing.T) {
 						Name:      "web-rs",
 						Namespace: "prod",
 						UID:       types.UID("rs-1"),
+						Labels:    map[string]string{"app": "web"},
 						OwnerReferences: []metav1.OwnerReference{
 							{Kind: "Deployment", Name: "web", UID: types.UID("deploy-1")},
 						},
@@ -525,6 +528,7 @@ func TestWorkloadNodeCheckerCheckMetadataServer(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "nightly-100-pod",
 						Namespace: "prod",
+						Labels:    map[string]string{"batch.kubernetes.io/controller-uid": "cj-job-1"},
 						OwnerReferences: []metav1.OwnerReference{
 							{Kind: "Job", Name: "nightly-100", UID: types.UID("cj-job-1")},
 						},
@@ -535,6 +539,7 @@ func TestWorkloadNodeCheckerCheckMetadataServer(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "other-job-pod",
 						Namespace: "prod",
+						Labels:    map[string]string{"batch.kubernetes.io/controller-uid": "other-job-uid"},
 						OwnerReferences: []metav1.OwnerReference{
 							{Kind: "Job", Name: "other-job", UID: types.UID("other-job-uid")},
 						},
@@ -571,6 +576,7 @@ func TestWorkloadNodeCheckerCheckMetadataServer(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "nightly-old-pod",
 						Namespace: "prod",
+						Labels:    map[string]string{"batch.kubernetes.io/controller-uid": "cj-job-old"},
 						OwnerReferences: []metav1.OwnerReference{
 							{Kind: "Job", Name: "nightly-old", UID: types.UID("cj-job-old")},
 						},
@@ -689,4 +695,352 @@ func TestWorkloadNodeCheckerRunningPodMissingNodeReturnsNotFound(t *testing.T) {
 	if !apierrors.IsNotFound(err) {
 		t.Fatalf("checkMetadataServer(%+v) err = %v, want NotFound error", target, err)
 	}
+}
+
+func TestWorkloadNodeCheckerListSelectorsScoped(t *testing.T) {
+	t.Run("DeploymentReplicaSetListUsesSelector", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset(
+			&appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "prod", UID: types.UID("deploy-1")},
+				Spec: appsv1.DeploymentSpec{
+					Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+				},
+			},
+			&appsv1.ReplicaSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "web-rs",
+					Namespace: "prod",
+					UID:       types.UID("rs-1"),
+					Labels:    map[string]string{"app": "web"},
+					OwnerReferences: []metav1.OwnerReference{
+						{Kind: "Deployment", Name: "web", UID: types.UID("deploy-1")},
+					},
+				},
+			},
+		)
+		workload, err := fetchWorkload(t.Context(), clientset, workloadTarget{namespace: "prod", name: "web", kind: "deployment"})
+		if err != nil {
+			t.Fatalf("fetchWorkload() unexpected error: %v", err)
+		}
+		clientset.ClearActions()
+
+		checker := &workloadNodeChecker{clientset: clientset}
+		if _, err := checker.pods(t.Context(), workload); err != nil {
+			t.Fatalf("checker.pods() unexpected error: %v", err)
+		}
+
+		sawRSList := false
+		for _, action := range clientset.Actions() {
+			if listAction, ok := action.(k8stesting.ListAction); ok && action.GetResource().Resource == "replicasets" {
+				sawRSList = true
+				if got := listAction.GetListRestrictions().Labels.String(); got != "app=web" {
+					t.Errorf("replicasets list LabelSelector = %q, want %q", got, "app=web")
+				}
+			}
+		}
+		if !sawRSList {
+			t.Fatal("expected a list action on replicasets, saw none")
+		}
+	})
+
+	t.Run("CronJobPodListUsesJobSelector", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset(
+			&batchv1.CronJob{
+				ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: "prod", UID: types.UID("cj-1")},
+			},
+			&batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "nightly-100",
+					Namespace: "prod",
+					UID:       types.UID("cj-job-1"),
+					OwnerReferences: []metav1.OwnerReference{
+						{Kind: "CronJob", Name: "nightly", UID: types.UID("cj-1")},
+					},
+				},
+			},
+			&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "nightly-100-pod",
+					Namespace: "prod",
+					Labels:    map[string]string{"batch.kubernetes.io/controller-uid": "cj-job-1"},
+					OwnerReferences: []metav1.OwnerReference{
+						{Kind: "Job", Name: "nightly-100", UID: types.UID("cj-job-1")},
+					},
+				},
+			},
+		)
+		workload, err := fetchWorkload(t.Context(), clientset, workloadTarget{namespace: "prod", name: "nightly", kind: "cronjob"})
+		if err != nil {
+			t.Fatalf("fetchWorkload() unexpected error: %v", err)
+		}
+		clientset.ClearActions()
+
+		checker := &workloadNodeChecker{clientset: clientset}
+		pods, err := checker.pods(t.Context(), workload)
+		if err != nil {
+			t.Fatalf("checker.pods() unexpected error: %v", err)
+		}
+		if len(pods) != 1 || pods[0].Name != "nightly-100-pod" {
+			t.Fatalf("checker.pods() = %v, want [nightly-100-pod]", pods)
+		}
+
+		sawPodList := false
+		for _, action := range clientset.Actions() {
+			if listAction, ok := action.(k8stesting.ListAction); ok && action.GetResource().Resource == "pods" {
+				sawPodList = true
+				wantSel := "batch.kubernetes.io/controller-uid=cj-job-1"
+				if got := listAction.GetListRestrictions().Labels.String(); got != wantSel {
+					t.Errorf("pods list LabelSelector = %q, want %q", got, wantSel)
+				}
+			}
+		}
+		if !sawPodList {
+			t.Fatal("expected a list action on pods, saw none")
+		}
+	})
+}
+
+func TestWorkloadNodeCheckerCheckHostNetwork(t *testing.T) {
+	tests := []struct {
+		name           string
+		target         workloadTarget
+		objects        []runtime.Object
+		wantErr        error
+		wantErrSubstrs []string
+		wantOutSubstrs []string
+	}{
+		{
+			name:   "PodWithoutHostNetworkPasses",
+			target: workloadTarget{namespace: "prod", name: "my-pod", kind: "pod"},
+			objects: []runtime.Object{
+				&corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Name: "my-pod", Namespace: "prod"},
+					Spec:       corev1.PodSpec{HostNetwork: false},
+				},
+			},
+			wantOutSubstrs: []string{`Pod "my-pod" does not use hostNetwork: true`},
+		},
+		{
+			name:   "PodWithHostNetworkFails",
+			target: workloadTarget{namespace: "prod", name: "hostnet-pod", kind: "pod"},
+			objects: []runtime.Object{
+				&corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Name: "hostnet-pod", Namespace: "prod"},
+					Spec:       corev1.PodSpec{HostNetwork: true},
+				},
+			},
+			wantErr:        errHostNetworkEnabled,
+			wantErrSubstrs: []string{`Pod "hostnet-pod"`, "hostNetwork: true", "bypass the GKE Metadata Server"},
+		},
+		{
+			name:   "DeploymentTemplateHostNetworkScaledToZeroFails",
+			target: workloadTarget{namespace: "prod", name: "web", kind: "deployment"},
+			objects: []runtime.Object{
+				&appsv1.Deployment{
+					ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "prod", UID: types.UID("deploy-1")},
+					Spec: appsv1.DeploymentSpec{
+						Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{HostNetwork: true},
+						},
+					},
+				},
+			},
+			wantErr:        errHostNetworkEnabled,
+			wantErrSubstrs: []string{`Deployment "web"`, "in its pod template"},
+		},
+		{
+			name:   "DeploymentActivePodWithHostNetworkFailsAfterTemplateFixed",
+			target: workloadTarget{namespace: "prod", name: "web", kind: "deployment"},
+			objects: []runtime.Object{
+				&appsv1.Deployment{
+					ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "prod", UID: types.UID("deploy-1")},
+					Spec: appsv1.DeploymentSpec{
+						Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{HostNetwork: false},
+						},
+					},
+				},
+				&appsv1.ReplicaSet{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "web-old-rs",
+						Namespace: "prod",
+						UID:       types.UID("rs-old"),
+						Labels:    map[string]string{"app": "web"},
+						OwnerReferences: []metav1.OwnerReference{
+							{Kind: "Deployment", Name: "web", UID: types.UID("deploy-1")},
+						},
+					},
+				},
+				&corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "web-old-pod",
+						Namespace: "prod",
+						Labels:    map[string]string{"app": "web"},
+						OwnerReferences: []metav1.OwnerReference{
+							{Kind: "ReplicaSet", Name: "web-old-rs", UID: types.UID("rs-old")},
+						},
+					},
+					Spec:   corev1.PodSpec{HostNetwork: true},
+					Status: corev1.PodStatus{Phase: corev1.PodRunning},
+				},
+			},
+			wantErr:        errHostNetworkEnabled,
+			wantErrSubstrs: []string{"active pod(s) with hostNetwork: true", "web-old-pod"},
+		},
+		{
+			name:   "DeploymentTerminatedHostNetworkPodIgnoredWhenTemplateClean",
+			target: workloadTarget{namespace: "prod", name: "web", kind: "deployment"},
+			objects: []runtime.Object{
+				&appsv1.Deployment{
+					ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "prod", UID: types.UID("deploy-1")},
+					Spec: appsv1.DeploymentSpec{
+						Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+					},
+				},
+				&appsv1.ReplicaSet{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "web-rs",
+						Namespace: "prod",
+						UID:       types.UID("rs-1"),
+						Labels:    map[string]string{"app": "web"},
+						OwnerReferences: []metav1.OwnerReference{
+							{Kind: "Deployment", Name: "web", UID: types.UID("deploy-1")},
+						},
+					},
+				},
+				&corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "web-done",
+						Namespace: "prod",
+						Labels:    map[string]string{"app": "web"},
+						OwnerReferences: []metav1.OwnerReference{
+							{Kind: "ReplicaSet", Name: "web-rs", UID: types.UID("rs-1")},
+						},
+					},
+					Spec:   corev1.PodSpec{HostNetwork: true},
+					Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+				},
+			},
+			wantOutSubstrs: []string{"Workload pod spec does not use hostNetwork: true"},
+		},
+		{
+			name:   "CronJobTemplateHostNetworkFails",
+			target: workloadTarget{namespace: "prod", name: "nightly", kind: "cronjob"},
+			objects: []runtime.Object{
+				&batchv1.CronJob{
+					ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: "prod", UID: types.UID("cj-1")},
+					Spec: batchv1.CronJobSpec{
+						JobTemplate: batchv1.JobTemplateSpec{
+							Spec: batchv1.JobSpec{
+								Template: corev1.PodTemplateSpec{
+									Spec: corev1.PodSpec{HostNetwork: true},
+								},
+							},
+						},
+					},
+				},
+			},
+			wantErr:        errHostNetworkEnabled,
+			wantErrSubstrs: []string{`CronJob "nightly"`, "in its pod template"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clientset := fake.NewSimpleClientset(tc.objects...)
+			workload, err := fetchWorkload(t.Context(), clientset, tc.target)
+			if err != nil {
+				t.Fatalf("fetchWorkload(%+v) unexpected error: %v", tc.target, err)
+			}
+
+			var out bytes.Buffer
+			checker := &workloadNodeChecker{clientset: clientset, out: &out}
+			err = checker.checkHostNetwork(t.Context(), workload)
+
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("checkHostNetwork(%+v) err = %v, want %v", tc.target, err, tc.wantErr)
+				}
+				for _, sub := range tc.wantErrSubstrs {
+					if !strings.Contains(err.Error(), sub) {
+						t.Errorf("checkHostNetwork(%+v) error = %q, want substring %q", tc.target, err.Error(), sub)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("checkHostNetwork(%+v) unexpected error: %v", tc.target, err)
+			}
+			for _, sub := range tc.wantOutSubstrs {
+				if !strings.Contains(out.String(), sub) {
+					t.Errorf("checkHostNetwork(%+v) output = %q, want substring %q", tc.target, out.String(), sub)
+				}
+			}
+		})
+	}
+}
+
+func TestWorkloadNodeCheckerCheckWorkloadCombinesErrors(t *testing.T) {
+	t.Run("StandardClusterCombinesHostNetworkAndMetadataErrors", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset(
+			&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "bad-pod", Namespace: "prod"},
+				Spec:       corev1.PodSpec{HostNetwork: true, NodeName: "node-no-wif"},
+			},
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "node-no-wif"},
+			},
+		)
+		workload, err := fetchWorkload(t.Context(), clientset, workloadTarget{namespace: "prod", name: "bad-pod", kind: "pod"})
+		if err != nil {
+			t.Fatalf("fetchWorkload() unexpected error: %v", err)
+		}
+
+		var out bytes.Buffer
+		checker := &workloadNodeChecker{clientset: clientset, out: &out}
+		err = checker.checkWorkload(t.Context(), &containerpb.Cluster{Name: "std"}, workload)
+		if !errors.Is(err, errHostNetworkEnabled) {
+			t.Errorf("checkWorkload() err = %v, want %v", err, errHostNetworkEnabled)
+		}
+		if !errors.Is(err, errMetadataServerDisabled) {
+			t.Errorf("checkWorkload() err = %v, want %v", err, errMetadataServerDisabled)
+		}
+	})
+
+	t.Run("AutopilotClusterChecksHostNetworkAndSkipsNodeGets", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset(
+			&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "bad-pod", Namespace: "prod"},
+				Spec:       corev1.PodSpec{HostNetwork: true, NodeName: "node-no-wif"},
+			},
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "node-no-wif"},
+			},
+		)
+		workload, err := fetchWorkload(t.Context(), clientset, workloadTarget{namespace: "prod", name: "bad-pod", kind: "pod"})
+		if err != nil {
+			t.Fatalf("fetchWorkload() unexpected error: %v", err)
+		}
+		clientset.ClearActions()
+
+		var out bytes.Buffer
+		checker := &workloadNodeChecker{clientset: clientset, out: &out}
+		err = checker.checkWorkload(t.Context(), &containerpb.Cluster{
+			Name:      "autopilot",
+			Autopilot: &containerpb.Autopilot{Enabled: true},
+		}, workload)
+		if !errors.Is(err, errHostNetworkEnabled) {
+			t.Errorf("checkWorkload() err = %v, want %v", err, errHostNetworkEnabled)
+		}
+		if errors.Is(err, errMetadataServerDisabled) {
+			t.Errorf("checkWorkload() on Autopilot unexpectedly returned %v", errMetadataServerDisabled)
+		}
+		for _, action := range clientset.Actions() {
+			if action.GetVerb() == "get" && action.GetResource().Resource == "nodes" {
+				t.Errorf("checkWorkload() on Autopilot unexpectedly queried node: %v", action)
+			}
+		}
+	})
 }

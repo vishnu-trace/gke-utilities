@@ -18,9 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"maps"
 	"net"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -29,11 +27,11 @@ import (
 
 	container "cloud.google.com/go/container/apiv1"
 	"cloud.google.com/go/container/apiv1/containerpb"
-	cloudiam "cloud.google.com/go/iam"
 	"cloud.google.com/go/iam/apiv1/iampb"
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/oauth2"
 	"google.golang.org/api/option"
+	"google.golang.org/genproto/googleapis/type/expr"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -47,88 +45,22 @@ import (
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
-func TestGetKubeconfig(t *testing.T) {
-	origKubeconfigPath := kubeconfigpath
-	t.Cleanup(func() { kubeconfigpath = origKubeconfigPath })
-
-	t.Run("Success", func(t *testing.T) {
-		tempDir := t.TempDir()
-		t.Setenv("HOME", tempDir)
-		kubeDir := filepath.Join(tempDir, ".kube")
-		if err := os.Mkdir(kubeDir, 0755); err != nil {
-			t.Fatalf("os.Mkdir(%q) unexpected error: %v", kubeDir, err)
-		}
-		configPath := filepath.Join(kubeDir, "config")
-		if err := os.WriteFile(configPath, []byte("test-config"), 0644); err != nil {
-			t.Fatalf("os.WriteFile(%q) unexpected error: %v", configPath, err)
-		}
-
-		kubeconfigpath = ""
-		if err := getKubeconfig("true"); err != nil {
-			t.Fatalf("getKubeconfig(\"true\") unexpected error: %v", err)
-		}
-		if kubeconfigpath != configPath {
-			t.Errorf(`after getKubeconfig("true"), kubeconfigpath = %q, want %q`, kubeconfigpath, configPath)
-		}
-	})
-
-	t.Run("DisabledClearsPath", func(t *testing.T) {
-		tempDir := t.TempDir()
-		t.Setenv("HOME", tempDir)
-		kubeconfigpath = "/some/previous/path"
-
-		if err := getKubeconfig("false"); err != nil {
-			t.Fatalf(`getKubeconfig("false") unexpected error: %v`, err)
-		}
-		if kubeconfigpath != "" {
-			t.Errorf(`after getKubeconfig("false"), kubeconfigpath = %q, want ""`, kubeconfigpath)
-		}
-	})
-
-	t.Run("InvalidBool", func(t *testing.T) {
-		kubeconfigpath = "/existing/path"
-
-		if err := getKubeconfig("not-a-bool"); err == nil {
-			t.Fatal(`getKubeconfig("not-a-bool") = nil, want error`)
-		}
-		if kubeconfigpath != "/existing/path" {
-			t.Errorf(`after getKubeconfig("not-a-bool"), kubeconfigpath = %q, want %q`, kubeconfigpath, "/existing/path")
-		}
-	})
-
-	t.Run("NoHomeDir", func(t *testing.T) {
-		origHome, hadHome := os.LookupEnv("HOME")
-		t.Cleanup(func() {
-			if hadHome {
-				os.Setenv("HOME", origHome)
-			}
-		})
-		os.Unsetenv("HOME")
-
-		if _, err := os.UserHomeDir(); err == nil {
-			t.Skip("Skipping test: unable to reliably trigger UserHomeDir error")
-		}
-		if err := getKubeconfig("true"); err == nil {
-			t.Fatal(`getKubeconfig("true") with unset HOME = nil, want error`)
-		}
-	})
-
-	t.Run("KubeconfigNotFound", func(t *testing.T) {
-		tempDir := t.TempDir()
-		t.Setenv("HOME", tempDir)
-		kubeconfigpath = ""
-
-		if err := getKubeconfig("true"); err == nil {
-			t.Fatal(`getKubeconfig("true") with missing file = nil, want error`)
-		}
-		if kubeconfigpath != "" {
-			t.Errorf(`after getKubeconfig("true") with missing file, kubeconfigpath = %q, want ""`, kubeconfigpath)
-		}
-	})
-}
-
 func TestGetK8sClientset(t *testing.T) {
+	origUseLocal := useLocalKubeconfig
+	origContext := kubeContext
+	origProject := projectID
+	origLocation := location
+	origCluster := clusterName
+	t.Cleanup(func() {
+		useLocalKubeconfig = origUseLocal
+		kubeContext = origContext
+		projectID = origProject
+		location = origLocation
+		clusterName = origCluster
+	})
+
 	cluster := &containerpb.Cluster{
+		Name:     "my-cluster",
 		Endpoint: "localhost:8080",
 		MasterAuth: &containerpb.MasterAuth{
 			ClusterCaCertificate: "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUVMVENDQXBXZ0F3SUJBZ0lSQU9OUVQ4QXh2OWk0WURpenFrVEJidEV3RFFZSktvWklodmNOQVFFTEJRQXcKTHpFdE1Dc0dBMVVFQXhNa1pHUmlOV0UwWkdRdE1EQTRNUzAwT1RZMUxXRXdNakF0TWpoaE9UazBPVEJpTnpZNApNQ0FYRFRJMU1EVXhNakF5TWpjMU1Gb1lEekl3TlRVd05UQTFNRE15TnpVd1dqQXZNUzB3S3dZRFZRUURFeVJrClpHSTFZVFJrWkMwd01EZ3hMVFE1TmpVdFlUQXlNQzB5T0dFNU9UUTVNR0kzTmpnd2dnR2lNQTBHQ1NxR1NJYjMKRFFFQkFRVUFBNElCandBd2dnR0tBb0lCZ1FEc1p4TllYR2NmN0dJOVA2eFVRanhlYTRMY0N0d01pcmNZUWtVOApRcG82bUFoMkZoKzJvQkZlNFhzb2Z3QWdmSnFWODdEdmlZdC9RV3BiYlovY1drMHBjcnNzaWNjUzV0QXQ5NGhmClBMY09FYkJ6QWJBY1ozbXFHeGtBNjZ5YWlmbnd4RGROYVkxSmRPakRMZnUyd0t5M3lZdXdtUHYycFFob0NQVmEKaUd3bzlIRWt2Uk0yWkdQZzVOdFJVZ2NGb2c5Ukk3a3BVK1NJUkZ6MlRaakNSc0Z1SVl1VERzR0dEaHlTazQxUwpvOVpUN05lMUxaY2k4dWpMNzZNbVRZbXpHblhjcjRsdFdqY3MxYkZCN3RnUFZkZnBVV1dJdDdkNm1BQVhBUjJVCmp5RThZNWF6cmJ3YTl3cVd3N2hHVG9WZkhtdUFvdTUzQ3F6VkxjSEdlYnJnN3J2MGU0MHQxcncySGtCaG55bGkKRFUwc3R4SlNEeEhoU1A0aWRHQVkwaG5WVUJpTU9HdUVWeWpKaFlqS3h4d2JOR21zN2loZ3RtdFBnb1ZMRmFDZQpjRlFiQ0pKcFVZbDZFZ01jMkQyMVJyRUZXR1V4SlFEbnZwQ0g1TTViTTQxRlBNUEJqMVc1TzRGMmY1Wjc1ajdMCnNhazU5Y0FIam9FNDNKczlwenMxbHZsTDc5MENBd0VBQWFOQ01FQXdEZ1lEVlIwUEFRSC9CQVFEQWdJRU1BOEcKQTFVZEV3RUIvd1FGTUFNQkFmOHdIUVlEVlIwT0JCWUVGRDhGQzhCOXlHdTdqeE5yZGlQQUZMSzlVSXhvTUEwRwpDU3FHU0liM0RRRUJDd1VBQTRJQmdRQklHbUZrTStkcDRqYXFCK3RMTkdPTHZLWUJpaDFpemdhVzZWenFoUkl3CnlJQ1ZNYno1MzY2aW1ySjkxMVdaQ3o1U3NrdXRGQVJ0VTVGd01pVjZBTjFxUExmbndyMHdmTkVkUFJEUGovWEsKYzNnbEl6RGFkNnZVYkxZRmxlVDBPMnk4TEVmaVhPMzNYNXNOTHNsQkxXNCttenBUWHYwTnRveGRRS3lxWDE1cwo5bWcxalEwQzFDRDZzdHJ3RU9PcGZqcGRpSUZBZHYzMkVKSExPbjN1d2xraURpOTlQUks1NTV6NE5sS3VrTG9HCk9mVUorNmdsaGltZ1A2LytSWnY4eE92M2R2bHZqckZKUndiUS8rTnNhUFRwTlRyMk5tenFqdDdUU2FubXBsMzgKYXJ4NEh5T1Z3YTZaWS92V0l1R2pROUt3d0dPU3IrTGtyU3l1Smw1Rm9TVll1MkZuYnNPQVJObEhXYXNlNC8rTwp5eFZVMHU2ckREVG4zRGtjc09KSUluOXNOU3dRUW9zbXB4MC9peGtIa2JnejI5bklwVlAyV0lacUxRSFFBeEsxClh3ZGZaZ3JCdTF5N0M0ejRNNlRhT3ZFT0I1YlR5YzE3TExJN2RhcHpJWCsyV09UN1dCTDBJNzRxVGJBSHN2TVQKOHZQZWk0cFNMK0hOMm5RQmxEK2JmWTQ9Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K",
@@ -136,47 +68,58 @@ func TestGetK8sClientset(t *testing.T) {
 	}
 
 	t.Run("FromClusterConfig", func(t *testing.T) {
-		kubeconfigpath = ""
+		useLocalKubeconfig = false
+		kubeContext = ""
 		clientset, err := getK8sClientset(cluster)
 		assert.NoError(t, err)
 		assert.NotNil(t, clientset)
 	})
 
-	t.Run("FromKubeconfigPath", func(t *testing.T) {
+	t.Run("FromLocalKubeconfigEnv", func(t *testing.T) {
 		cfg := clientcmdapi.Config{
 			Clusters: map[string]*clientcmdapi.Cluster{
-				"test-cluster": {
-					Server: "https://localhost",
+				"gke_my-proj_us-central1_my-cluster": {
+					Server: "https://localhost:8080",
 				},
 			},
 			Contexts: map[string]*clientcmdapi.Context{
-				"test-context": {
-					Cluster: "test-cluster",
+				"gke_my-proj_us-central1_my-cluster": {
+					Cluster: "gke_my-proj_us-central1_my-cluster",
 				},
 			},
-			CurrentContext: "test-context",
+			CurrentContext: "gke_my-proj_us-central1_my-cluster",
 		}
-		tmpfile, err := os.CreateTemp("", "kubeconfig")
-		assert.NoError(t, err)
-		defer os.Remove(tmpfile.Name())
-
-		err = clientcmd.WriteToFile(cfg, tmpfile.Name())
+		kubeconfigFile := filepath.Join(t.TempDir(), "kubeconfig")
+		err := clientcmd.WriteToFile(cfg, kubeconfigFile)
 		assert.NoError(t, err)
 
-		kubeconfigpath = tmpfile.Name()
+		t.Setenv("KUBECONFIG", kubeconfigFile)
+		useLocalKubeconfig = true
+		kubeContext = ""
+		projectID = "my-proj"
+		location = "us-central1"
+		clusterName = "my-cluster"
+
 		clientset, err := getK8sClientset(cluster)
 		assert.NoError(t, err)
 		assert.NotNil(t, clientset)
 	})
 
-	t.Run("FromKubeconfigPathError", func(t *testing.T) {
-		kubeconfigpath = "/path/to/non/existent/config"
+	t.Run("FromLocalKubeconfigMissingContext", func(t *testing.T) {
+		t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "missing"))
+		useLocalKubeconfig = true
+		kubeContext = ""
+		projectID = "my-proj"
+		location = "us-central1"
+		clusterName = "my-cluster"
+
 		_, err := getK8sClientset(cluster)
 		assert.Error(t, err)
 	})
 
 	t.Run("InvalidBase64Cert", func(t *testing.T) {
-		kubeconfigpath = ""
+		useLocalKubeconfig = false
+		kubeContext = ""
 		invalidCluster := &containerpb.Cluster{
 			Endpoint: "localhost:8080",
 			MasterAuth: &containerpb.MasterAuth{
@@ -196,35 +139,107 @@ func TestBuildK8sRESTConfig(t *testing.T) {
 	kubeconfigFile := filepath.Join(tempDir, "kubeconfig")
 	if err := clientcmd.WriteToFile(clientcmdapi.Config{
 		Clusters: map[string]*clientcmdapi.Cluster{
-			"local": {Server: "https://127.0.0.1:6443"},
+			"other":        {Server: "https://198.51.100.9"},
+			"target-gke":   {Server: "https://34.1.2.3"},
+			"target-port":  {Server: "https://34.1.2.3:443/"},
+			"local-tunnel": {Server: "https://127.0.0.1:6443"},
 		},
 		Contexts: map[string]*clientcmdapi.Context{
-			"local": {Cluster: "local"},
+			"other-context":                      {Cluster: "other"},
+			"gke_my-proj_us-central1_my-cluster": {Cluster: "target-gke"},
+			"target-with-port":                   {Cluster: "target-port"},
+			"custom-tunnel":                      {Cluster: "local-tunnel"},
 		},
-		CurrentContext: "local",
+		CurrentContext: "other-context",
 	}, kubeconfigFile); err != nil {
 		t.Fatalf("clientcmd.WriteToFile(%q) unexpected error: %v", kubeconfigFile, err)
+	}
+
+	matchingCluster := &containerpb.Cluster{
+		Name:     "my-cluster",
+		Endpoint: "34.1.2.3",
 	}
 
 	tests := []struct {
 		name           string
 		cluster        *containerpb.Cluster
-		kubeconfigPath string
+		kubeOpts       kubeconfigOptions
+		kubeconfigEnv  string
 		wantHost       string
 		wantHasCAData  bool
 		wantWarnSubstr string
 		wantErr        error
+		wantErrSubstr  string
 	}{
 		{
-			name:           "KubeconfigPathOverridesCluster",
-			kubeconfigPath: kubeconfigFile,
-			wantHost:       "https://127.0.0.1:6443",
-			wantHasCAData:  false,
+			name:    "LocalKubeconfigDefaultsToGKEContextOverCurrentContext",
+			cluster: matchingCluster,
+			kubeOpts: kubeconfigOptions{
+				useLocal:     true,
+				project:      "my-proj",
+				location:     "us-central1",
+				cluster:      "my-cluster",
+				loadingRules: &clientcmd.ClientConfigLoadingRules{ExplicitPath: kubeconfigFile},
+			},
+			wantHost:      "https://34.1.2.3",
+			wantHasCAData: false,
 		},
 		{
-			name:           "ErrorWhenKubeconfigMissing",
-			kubeconfigPath: filepath.Join(tempDir, "missing"),
-			wantErr:        os.ErrNotExist,
+			name:          "LocalKubeconfigHonorsKUBECONFIGEnvVar",
+			cluster:       matchingCluster,
+			kubeconfigEnv: kubeconfigFile,
+			kubeOpts: kubeconfigOptions{
+				useLocal: true,
+				project:  "my-proj",
+				location: "us-central1",
+				cluster:  "my-cluster",
+			},
+			wantHost:      "https://34.1.2.3",
+			wantHasCAData: false,
+		},
+		{
+			name:    "LocalKubeconfigMatchingPort443NoWarning",
+			cluster: matchingCluster,
+			kubeOpts: kubeconfigOptions{
+				useLocal:     true,
+				context:      "target-with-port",
+				loadingRules: &clientcmd.ClientConfigLoadingRules{ExplicitPath: kubeconfigFile},
+			},
+			wantHost:      "https://34.1.2.3:443/",
+			wantHasCAData: false,
+		},
+		{
+			name:    "LocalKubeconfigExplicitContextWarnsOnHostMismatch",
+			cluster: matchingCluster,
+			kubeOpts: kubeconfigOptions{
+				useLocal:     true,
+				context:      "custom-tunnel",
+				loadingRules: &clientcmd.ClientConfigLoadingRules{ExplicitPath: kubeconfigFile},
+			},
+			wantHost:       "https://127.0.0.1:6443",
+			wantHasCAData:  false,
+			wantWarnSubstr: "does not match any control plane endpoint",
+		},
+		{
+			name:    "LocalKubeconfigMissingContextReturnsHelpfulError",
+			cluster: matchingCluster,
+			kubeOpts: kubeconfigOptions{
+				useLocal:     true,
+				project:      "my-proj",
+				location:     "us-central1",
+				cluster:      "different-cluster",
+				loadingRules: &clientcmd.ClientConfigLoadingRules{ExplicitPath: kubeconfigFile},
+			},
+			wantErrSubstr: "pass --context",
+		},
+		{
+			name:    "ContextFlagWithoutLocalKubeconfigReturnsError",
+			cluster: matchingCluster,
+			kubeOpts: kubeconfigOptions{
+				useLocal: false,
+				context:  "custom-tunnel",
+			},
+			wantErr: errInvalidKubeconfigFlag,
 		},
 		{
 			name: "DNSEndpointPreferredWhenExternalTrafficAllowed",
@@ -481,35 +496,122 @@ func TestBuildK8sRESTConfig(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.kubeconfigEnv != "" {
+				t.Setenv("KUBECONFIG", tc.kubeconfigEnv)
+			}
 			var warnBuf bytes.Buffer
-			cfg, err := buildK8sRESTConfig(tc.cluster, tc.kubeconfigPath, &warnBuf)
+			cfg, err := buildK8sRESTConfig(tc.cluster, tc.kubeOpts, &warnBuf)
 
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) {
-					t.Fatalf("buildK8sRESTConfig(%q, %q) err = %v, want %v", tc.cluster.GetName(), tc.kubeconfigPath, err, tc.wantErr)
+					t.Fatalf("buildK8sRESTConfig(%q, %+v) err = %v, want %v", tc.cluster.GetName(), tc.kubeOpts, err, tc.wantErr)
+				}
+				return
+			}
+			if tc.wantErrSubstr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr) {
+					t.Fatalf("buildK8sRESTConfig(%q, %+v) err = %v, want substring %q", tc.cluster.GetName(), tc.kubeOpts, err, tc.wantErrSubstr)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("buildK8sRESTConfig(%q, %q) unexpected error: %v", tc.cluster.GetName(), tc.kubeconfigPath, err)
+				t.Fatalf("buildK8sRESTConfig(%q, %+v) unexpected error: %v", tc.cluster.GetName(), tc.kubeOpts, err)
 			}
 
 			if cfg.Host != tc.wantHost {
-				t.Errorf("buildK8sRESTConfig(%q, %q).Host = %q, want %q", tc.cluster.GetName(), tc.kubeconfigPath, cfg.Host, tc.wantHost)
+				t.Errorf("buildK8sRESTConfig(%q, %+v).Host = %q, want %q", tc.cluster.GetName(), tc.kubeOpts, cfg.Host, tc.wantHost)
 			}
 			if cfg.UserAgent != userAgent() {
-				t.Errorf("buildK8sRESTConfig(%q, %q).UserAgent = %q, want %q", tc.cluster.GetName(), tc.kubeconfigPath, cfg.UserAgent, userAgent())
+				t.Errorf("buildK8sRESTConfig(%q, %+v).UserAgent = %q, want %q", tc.cluster.GetName(), tc.kubeOpts, cfg.UserAgent, userAgent())
 			}
 			gotHasCAData := len(cfg.TLSClientConfig.CAData) > 0
 			if gotHasCAData != tc.wantHasCAData {
-				t.Errorf("buildK8sRESTConfig(%q, %q).TLSClientConfig.CAData present = %t, want %t", tc.cluster.GetName(), tc.kubeconfigPath, gotHasCAData, tc.wantHasCAData)
+				t.Errorf("buildK8sRESTConfig(%q, %+v).TLSClientConfig.CAData present = %t, want %t", tc.cluster.GetName(), tc.kubeOpts, gotHasCAData, tc.wantHasCAData)
 			}
 			if tc.wantWarnSubstr != "" {
 				if !strings.Contains(warnBuf.String(), tc.wantWarnSubstr) {
-					t.Errorf("buildK8sRESTConfig(%q, %q) warning = %q, want substring %q", tc.cluster.GetName(), tc.kubeconfigPath, warnBuf.String(), tc.wantWarnSubstr)
+					t.Errorf("buildK8sRESTConfig(%q, %+v) warning = %q, want substring %q", tc.cluster.GetName(), tc.kubeOpts, warnBuf.String(), tc.wantWarnSubstr)
 				}
 			} else if warnBuf.Len() > 0 {
-				t.Errorf("buildK8sRESTConfig(%q, %q) unexpected warning: %q", tc.cluster.GetName(), tc.kubeconfigPath, warnBuf.String())
+				t.Errorf("buildK8sRESTConfig(%q, %+v) unexpected warning: %q", tc.cluster.GetName(), tc.kubeOpts, warnBuf.String())
+			}
+		})
+	}
+}
+
+func TestMatchesKSAPrincipal(t *testing.T) {
+	const (
+		pool = "cluster-project.svc.id.goog"
+		ns   = "prod"
+		sa   = "app"
+	)
+
+	tests := []struct {
+		name   string
+		member string
+		want   bool
+	}{
+		{
+			name:   "ExactLegacyServiceAccount",
+			member: "serviceAccount:cluster-project.svc.id.goog[prod/app]",
+			want:   true,
+		},
+		{
+			name:   "ExactPrincipalURI",
+			member: "principal://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/cluster-project.svc.id.goog/subject/ns/prod/sa/app",
+			want:   true,
+		},
+		{
+			name:   "PrincipalSetNamespace",
+			member: "principalSet://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/cluster-project.svc.id.goog/namespace/prod",
+			want:   true,
+		},
+		{
+			name:   "PrincipalSetPoolWildcard",
+			member: "principalSet://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/cluster-project.svc.id.goog/*",
+			want:   true,
+		},
+		{
+			name:   "PrefixOverlapServiceAccountNameRejected",
+			member: "principal://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/cluster-project.svc.id.goog/subject/ns/prod/sa/app-other",
+			want:   false,
+		},
+		{
+			name:   "PrefixOverlapNamespaceRejected",
+			member: "principalSet://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/cluster-project.svc.id.goog/namespace/prod-other",
+			want:   false,
+		},
+		{
+			name:   "DeletedPrincipalURIRejected",
+			member: "deleted:principal://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/cluster-project.svc.id.goog/subject/ns/prod/sa/app?uid=123",
+			want:   false,
+		},
+		{
+			name:   "DeletedLegacyServiceAccountRejected",
+			member: "deleted:serviceAccount:cluster-project.svc.id.goog[prod/app]?uid=123",
+			want:   false,
+		},
+		{
+			name:   "DeletedPrincipalSetRejected",
+			member: "deleted:principalSet://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/cluster-project.svc.id.goog/namespace/prod?uid=123",
+			want:   false,
+		},
+		{
+			name:   "DifferentWorkloadPoolRejected",
+			member: "principal://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/other-project.svc.id.goog/subject/ns/prod/sa/app",
+			want:   false,
+		},
+		{
+			name:   "DifferentNamespaceRejected",
+			member: "serviceAccount:cluster-project.svc.id.goog[staging/app]",
+			want:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := matchesKSAPrincipal(tc.member, pool, ns, sa); got != tc.want {
+				t.Errorf("matchesKSAPrincipal(%q, %q, %q, %q) = %t, want %t", tc.member, pool, ns, sa, got, tc.want)
 			}
 		})
 	}
@@ -518,7 +620,7 @@ func TestBuildK8sRESTConfig(t *testing.T) {
 type fakeGCPIAMPolicyReader struct {
 	projectPolicy *iampb.Policy
 	projectErr    error
-	gsaPolicy     *cloudiam.Policy
+	gsaPolicy     *iampb.Policy
 	gsaErr        error
 
 	gotProject     string
@@ -530,15 +632,19 @@ func (f *fakeGCPIAMPolicyReader) ProjectIAMPolicy(_ context.Context, project str
 	return f.projectPolicy, f.projectErr
 }
 
-func (f *fakeGCPIAMPolicyReader) GSAIAMPolicy(_ context.Context, resource string) (*cloudiam.Policy, error) {
+func (f *fakeGCPIAMPolicyReader) GSAIAMPolicy(_ context.Context, resource string) (*iampb.Policy, error) {
 	f.gotGSAResource = resource
 	return f.gsaPolicy, f.gsaErr
 }
 
-func policyWithWIFMember(member string) *cloudiam.Policy {
-	p := &cloudiam.Policy{}
-	p.Add(member, "roles/iam.workloadIdentityUser")
-	return p
+func policyWithWIFMember(member string) *iampb.Policy {
+	return &iampb.Policy{
+		Version: 3,
+		Bindings: []*iampb.Binding{{
+			Role:    "roles/iam.workloadIdentityUser",
+			Members: []string{member},
+		}},
+	}
 }
 
 func TestKSACheckerCheck(t *testing.T) {
@@ -587,6 +693,7 @@ func TestKSACheckerCheck(t *testing.T) {
 		iamReader          *fakeGCPIAMPolicyReader
 		wantErrContains    []string
 		wantOutContains    []string
+		wantOutNotContains []string
 		wantProjectQueried string
 		wantGSAQueried     string
 	}{
@@ -608,6 +715,7 @@ func TestKSACheckerCheck(t *testing.T) {
 			ksa:     unannotatedKSA,
 			iamReader: &fakeGCPIAMPolicyReader{
 				projectPolicy: &iampb.Policy{
+					Version: 3,
 					Bindings: []*iampb.Binding{{
 						Role: "roles/storage.objectViewer",
 						Members: []string{
@@ -623,13 +731,35 @@ func TestKSACheckerCheck(t *testing.T) {
 			wantProjectQueried: "cluster-project",
 		},
 		{
-			name:    "DirectProjectBindingMissing",
+			name:    "DirectProjectBindingRejectsPrefixOverlapAndDeletedMembers",
+			cluster: defaultCluster,
+			ksa:     unannotatedKSA,
+			iamReader: &fakeGCPIAMPolicyReader{
+				projectPolicy: &iampb.Policy{
+					Version: 3,
+					Bindings: []*iampb.Binding{{
+						Role: "roles/storage.objectViewer",
+						Members: []string{
+							"principal://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/cluster-project.svc.id.goog/subject/ns/prod/sa/app-ksa-other",
+							"deleted:principal://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/cluster-project.svc.id.goog/subject/ns/prod/sa/app-ksa?uid=99",
+							"deleted:serviceAccount:cluster-project.svc.id.goog[prod/app-ksa]?uid=99",
+						},
+					}},
+				},
+			},
+			wantOutContains:    []string{"⚠️", "No direct IAM bindings found for KSA principal"},
+			wantOutNotContains: []string{"❌", "Found direct IAM bindings", "Checks passed!"},
+			wantProjectQueried: "cluster-project",
+		},
+		{
+			name:    "DirectProjectBindingMissingPrintsWarningNotCross",
 			cluster: defaultCluster,
 			ksa:     unannotatedKSA,
 			iamReader: &fakeGCPIAMPolicyReader{
 				projectPolicy: &iampb.Policy{},
 			},
-			wantOutContains:    []string{"No direct IAM bindings found for KSA principal"},
+			wantOutContains:    []string{"⚠️", "No direct IAM bindings found for KSA principal"},
+			wantOutNotContains: []string{"❌"},
 			wantProjectQueried: "cluster-project",
 		},
 		{
@@ -656,6 +786,65 @@ func TestKSACheckerCheck(t *testing.T) {
 			wantGSAQueried: "projects/cluster-project/serviceAccounts/app-sa@cluster-project.iam.gserviceaccount.com",
 		},
 		{
+			name:    "GSAImpersonationPrincipalURISuccess",
+			cluster: defaultCluster,
+			ksa:     sameProjectAnnotatedKSA,
+			iamReader: &fakeGCPIAMPolicyReader{
+				gsaPolicy: policyWithWIFMember("principal://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/cluster-project.svc.id.goog/subject/ns/prod/sa/app-ksa"),
+			},
+			wantOutContains: []string{
+				"Found IAM binding for member 'principal://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/cluster-project.svc.id.goog/subject/ns/prod/sa/app-ksa'",
+				"All checks passed!",
+			},
+			wantGSAQueried: "projects/cluster-project/serviceAccounts/app-sa@cluster-project.iam.gserviceaccount.com",
+		},
+		{
+			name:    "GSAImpersonationPrincipalSetNamespaceSuccess",
+			cluster: defaultCluster,
+			ksa:     sameProjectAnnotatedKSA,
+			iamReader: &fakeGCPIAMPolicyReader{
+				gsaPolicy: policyWithWIFMember("principalSet://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/cluster-project.svc.id.goog/namespace/prod"),
+			},
+			wantOutContains: []string{
+				"Found IAM binding for member 'principalSet://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/cluster-project.svc.id.goog/namespace/prod'",
+				"All checks passed!",
+			},
+			wantGSAQueried: "projects/cluster-project/serviceAccounts/app-sa@cluster-project.iam.gserviceaccount.com",
+		},
+		{
+			name:    "GSAImpersonationConditionalBindingSuccess",
+			cluster: defaultCluster,
+			ksa:     sameProjectAnnotatedKSA,
+			iamReader: &fakeGCPIAMPolicyReader{
+				gsaPolicy: &iampb.Policy{
+					Version: 3,
+					Bindings: []*iampb.Binding{
+						{
+							Role:    "roles/iam.workloadIdentityUser",
+							Members: []string{"serviceAccount:cluster-project.svc.id.goog[prod/other-ksa]"},
+							Condition: &expr.Expr{
+								Title:      "other",
+								Expression: "request.time < timestamp('2030-01-01T00:00:00Z')",
+							},
+						},
+						{
+							Role:    "roles/iam.workloadIdentityUser",
+							Members: []string{"serviceAccount:cluster-project.svc.id.goog[prod/app-ksa]"},
+							Condition: &expr.Expr{
+								Title:      "time-limited",
+								Expression: "request.time < timestamp('2030-01-01T00:00:00Z')",
+							},
+						},
+					},
+				},
+			},
+			wantOutContains: []string{
+				"Found conditional IAM binding for member 'serviceAccount:cluster-project.svc.id.goog[prod/app-ksa]'",
+				"All checks passed!",
+			},
+			wantGSAQueried: "projects/cluster-project/serviceAccounts/app-sa@cluster-project.iam.gserviceaccount.com",
+		},
+		{
 			name:    "GSAImpersonationCrossProjectWithFleetWorkloadPoolSuccess",
 			cluster: fleetCluster,
 			ksa:     crossProjectAnnotatedKSA,
@@ -669,18 +858,21 @@ func TestKSACheckerCheck(t *testing.T) {
 			wantGSAQueried: "projects/gsa-owner-proj/serviceAccounts/shared-sa@gsa-owner-proj.iam.gserviceaccount.com",
 		},
 		{
-			name:    "GSAImpersonationMissingBindingForFleetWorkloadPool",
+			name:    "GSAImpersonationMissingDirectBindingWarnsInsteadOfError",
 			cluster: fleetCluster,
 			ksa:     crossProjectAnnotatedKSA,
 			iamReader: &fakeGCPIAMPolicyReader{
 				// Policy only grants default cluster-project pool, not the Fleet pool.
 				gsaPolicy: policyWithWIFMember("serviceAccount:cluster-project.svc.id.goog[prod/app-ksa]"),
 			},
-			wantErrContains: []string{
-				"IAM binding not found",
+			wantOutContains: []string{
+				"⚠️",
+				"No direct IAM binding found on GSA",
+				"project, folder, or organization level",
 				"serviceAccount:fleet-host-proj.svc.id.goog[prod/app-ksa]",
 			},
-			wantGSAQueried: "projects/gsa-owner-proj/serviceAccounts/shared-sa@gsa-owner-proj.iam.gserviceaccount.com",
+			wantOutNotContains: []string{"All checks passed!"},
+			wantGSAQueried:     "projects/gsa-owner-proj/serviceAccounts/shared-sa@gsa-owner-proj.iam.gserviceaccount.com",
 		},
 		{
 			name:    "GSAImpersonationCrossProjectPermissionDenied",
@@ -730,6 +922,11 @@ func TestKSACheckerCheck(t *testing.T) {
 					t.Errorf("checker.check(%+v, %q) output = %q, want substring %q", target, tc.cluster.Name, out.String(), sub)
 				}
 			}
+			for _, forbidden := range tc.wantOutNotContains {
+				if strings.Contains(out.String(), forbidden) {
+					t.Errorf("checker.check(%+v, %q) output = %q, unexpectedly contains %q", target, tc.cluster.Name, out.String(), forbidden)
+				}
+			}
 			if tc.iamReader.gotProject != tc.wantProjectQueried {
 				t.Errorf("after checker.check(%+v, %q), queried project = %q, want %q", target, tc.cluster.Name, tc.iamReader.gotProject, tc.wantProjectQueried)
 			}
@@ -742,15 +939,21 @@ func TestKSACheckerCheck(t *testing.T) {
 
 func TestTokenFromConfig(t *testing.T) {
 	t.Run("NoAccessToken", func(t *testing.T) {
-		accessToken = ""
+		t.Setenv(accessTokenEnvVar, "")
 		tokenSource := tokenFromConfig()
 		assert.Nil(t, tokenSource)
 	})
 
-	t.Run("WithAccessToken", func(t *testing.T) {
+	t.Run("IgnoresUnprefixedAccessTokenEnvVar", func(t *testing.T) {
+		t.Setenv(accessTokenEnvVar, "")
+		t.Setenv("ACCESS_TOKEN", "unrelated-token")
+		tokenSource := tokenFromConfig()
+		assert.Nil(t, tokenSource)
+	})
+
+	t.Run("WithPrefixedAccessToken", func(t *testing.T) {
 		testToken := "test-access-token"
-		accessToken = testToken
-		defer func() { accessToken = "" }()
+		t.Setenv(accessTokenEnvVar, testToken)
 
 		tokenSource := tokenFromConfig()
 		assert.NotNil(t, tokenSource)
@@ -840,33 +1043,25 @@ func TestResolveVersion(t *testing.T) {
 	}
 }
 
-func TestUserAgentMatchesConcordPattern(t *testing.T) {
-	concordPattern := regexp.MustCompile(`^(?i)gke-wif-troubleshooter/([0-9A-Za-z._-]+)$`)
+func TestUserAgentFormat(t *testing.T) {
+	userAgentPattern := regexp.MustCompile(`^(?i)gke-wif-troubleshooter/([0-9A-Za-z._-]+)$`)
 	got := userAgent()
 	if got != "gke-wif-troubleshooter/"+defaultVersion {
 		t.Errorf("userAgent() = %q, want %q", got, "gke-wif-troubleshooter/"+defaultVersion)
 	}
-	if !concordPattern.MatchString(got) {
-		t.Errorf("userAgent() = %q, want match for Concord pattern %q", got, concordPattern.String())
+	if !userAgentPattern.MatchString(got) {
+		t.Errorf("userAgent() = %q, want match for pattern %q", got, userAgentPattern.String())
 	}
 }
 
 func TestClientOptions(t *testing.T) {
-	origAccessToken := accessToken
-	origInspectionToken := inspectionToken
-	t.Cleanup(func() {
-		accessToken = origAccessToken
-		inspectionToken = origInspectionToken
-	})
-
 	tests := []struct {
-		name            string
-		accessToken     string
-		inspectionToken string
-		wantLen         int
+		name        string
+		accessToken string
+		wantLen     int
 	}{
 		{
-			name:    "NoTokens",
+			name:    "NoToken",
 			wantLen: 1, // WithUserAgent only
 		},
 		{
@@ -874,26 +1069,14 @@ func TestClientOptions(t *testing.T) {
 			accessToken: "some-access-token",
 			wantLen:     2, // WithUserAgent + WithTokenSource
 		},
-		{
-			name:            "WithInspectionToken",
-			inspectionToken: "some-inspection-token",
-			wantLen:         2, // WithUserAgent + WithPerRPCCredentials
-		},
-		{
-			name:            "WithBothTokens",
-			accessToken:     "some-access-token",
-			inspectionToken: "some-inspection-token",
-			wantLen:         3, // WithUserAgent + WithPerRPCCredentials + WithTokenSource
-		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			accessToken = tc.accessToken
-			inspectionToken = tc.inspectionToken
+			t.Setenv(accessTokenEnvVar, tc.accessToken)
 			opts := clientOptions()
 			if len(opts) != tc.wantLen {
-				t.Errorf("len(clientOptions()) with accessToken=%t, inspectionToken=%t = %d, want %d", tc.accessToken != "", tc.inspectionToken != "", len(opts), tc.wantLen)
+				t.Errorf("len(clientOptions()) with accessToken=%t = %d, want %d", tc.accessToken != "", len(opts), tc.wantLen)
 			}
 		})
 	}
@@ -919,17 +1102,12 @@ func (s *captureMetadataClusterServer) capturedMetadata() metadata.MD {
 	return s.md
 }
 
-func TestClientOptionsSendsConcordUserAgentOverGRPC(t *testing.T) {
-	origAccessToken := accessToken
-	origInspectionToken := inspectionToken
+func TestClientOptionsSendsUserAgentOverGRPC(t *testing.T) {
 	origVersion := version
 	t.Cleanup(func() {
-		accessToken = origAccessToken
-		inspectionToken = origInspectionToken
 		version = origVersion
 	})
-	accessToken = ""
-	inspectionToken = ""
+	t.Setenv(accessTokenEnvVar, "")
 	version = "1.2.3"
 
 	lis := bufconn.Listen(1024 * 1024)
@@ -976,55 +1154,14 @@ func TestClientOptionsSendsConcordUserAgentOverGRPC(t *testing.T) {
 	if !strings.HasPrefix(gotUA[0], wantPrefix) {
 		t.Errorf("getGKECluster() with clientOptions() (version=%q) user-agent = %q, want prefix %q", version, gotUA[0], wantPrefix)
 	}
-	concordPattern := regexp.MustCompile(`(?i)gke-wif-troubleshooter/([0-9A-Za-z._-]+)`)
-	if matches := concordPattern.FindStringSubmatch(gotUA[0]); len(matches) < 2 || matches[1] != "1.2.3" {
-		t.Errorf("getGKECluster() with clientOptions() Concord regex %q on user-agent %q = %v, want version %q", concordPattern.String(), gotUA[0], matches, "1.2.3")
+	userAgentPattern := regexp.MustCompile(`(?i)gke-wif-troubleshooter/([0-9A-Za-z._-]+)`)
+	if matches := userAgentPattern.FindStringSubmatch(gotUA[0]); len(matches) < 2 || matches[1] != "1.2.3" {
+		t.Errorf("getGKECluster() with clientOptions() user-agent regex %q on %q = %v, want version %q", userAgentPattern.String(), gotUA[0], matches, "1.2.3")
 	}
 
 	gotAPIClient := md.Get("x-goog-api-client")
 	if len(gotAPIClient) == 0 || !strings.Contains(gotAPIClient[0], "gl-go/") {
 		t.Errorf("getGKECluster() with clientOptions() x-goog-api-client = %v, want non-empty header containing %q", gotAPIClient, "gl-go/")
-	}
-}
-
-func TestInspectionTokenCredsGetRequestMetadata(t *testing.T) {
-	tests := []struct {
-		name  string
-		token string
-		want  map[string]string
-	}{
-		{
-			name:  "EmptyToken",
-			token: "",
-			want:  nil,
-		},
-		{
-			name:  "WithInspectionToken",
-			token: "test-inspection-token",
-			want: map[string]string{
-				"x-goog-iam-authorization-token": "test-inspection-token",
-			},
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			creds := inspectionTokenCreds{token: tc.token}
-			got, err := creds.GetRequestMetadata(t.Context())
-			if err != nil {
-				t.Fatalf("inspectionTokenCreds{token: %q}.GetRequestMetadata() unexpected error: %v", tc.token, err)
-			}
-			if !maps.Equal(got, tc.want) {
-				t.Errorf("inspectionTokenCreds{token: %q}.GetRequestMetadata() = %v, want %v", tc.token, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestInspectionTokenCredsRequireTransportSecurity(t *testing.T) {
-	creds := inspectionTokenCreds{}
-	if got := creds.RequireTransportSecurity(); !got {
-		t.Errorf("inspectionTokenCreds{}.RequireTransportSecurity() = %t, want true", got)
 	}
 }
 

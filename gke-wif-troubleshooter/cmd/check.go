@@ -20,21 +20,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 
 	container "cloud.google.com/go/container/apiv1"
 	"cloud.google.com/go/container/apiv1/containerpb"
-	cloudiam "cloud.google.com/go/iam"
 	iam "cloud.google.com/go/iam/admin/apiv1"
 	iampb "cloud.google.com/go/iam/apiv1/iampb"
 	resourcemanager "cloud.google.com/go/resourcemanager/apiv3"
 	"github.com/spf13/cobra"
 	"golang.org/x/oauth2"
 	"google.golang.org/api/option"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -46,10 +43,11 @@ import (
 )
 
 var (
-	projectID      string
-	location       string
-	clusterName    string
-	kubeconfigpath string
+	projectID          string
+	location           string
+	clusterName        string
+	useLocalKubeconfig bool
+	kubeContext        string
 )
 
 // checkCmd represents the check command
@@ -67,39 +65,15 @@ func init() {
 	checkCmd.PersistentFlags().StringVar(&projectID, "project", "", "GCP project ID (required)")
 	checkCmd.PersistentFlags().StringVar(&location, "location", "", "GKE cluster location (region or zone) (required)")
 	checkCmd.PersistentFlags().StringVar(&clusterName, "cluster", "", "GKE cluster name (required)")
-	checkCmd.PersistentFlags().BoolFunc("local-kubeconfig", "Use local GKE cluster kubeconfig (optional)", getKubeconfig)
+	checkCmd.PersistentFlags().BoolVar(&useLocalKubeconfig, "local-kubeconfig", false, "Use local kubeconfig ($KUBECONFIG or ~/.kube/config) instead of building a client from the GKE API (optional)")
+	checkCmd.PersistentFlags().StringVar(&kubeContext, "context", "", "Kubeconfig context name to use with --local-kubeconfig (defaults to gke_<project>_<location>_<cluster>)")
 
 	checkCmd.MarkPersistentFlagRequired("project")
 	checkCmd.MarkPersistentFlagRequired("location")
 	checkCmd.MarkPersistentFlagRequired("cluster")
 }
 
-// getKubeconfig resolves the local kubeconfig path when --local-kubeconfig is enabled.
-func getKubeconfig(val string) error {
-	enabled, err := strconv.ParseBool(val)
-	if err != nil {
-		return fmt.Errorf("parsing --local-kubeconfig value %q: %w", val, err)
-	}
-	if !enabled {
-		kubeconfigpath = ""
-		return nil
-	}
-
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return fmt.Errorf("retrieving home directory: %w", err)
-	}
-	path := filepath.Join(homeDir, ".kube", "config")
-
-	if _, err := os.Stat(path); err != nil {
-		return fmt.Errorf("stat local kubeconfig: %w", err)
-	}
-	kubeconfigpath = path
-	return nil
-}
-
-// newGKEClient creates a new GKE ClusterManagerClient with the necessary options,
-// including the inspection token if it's set.
+// newGKEClient creates a new GKE ClusterManagerClient with the configured options.
 func newGKEClient(ctx context.Context) (*container.ClusterManagerClient, error) {
 	gkeClient, err := container.NewClusterManagerClient(ctx, clientOptions()...)
 	return gkeClient, err
@@ -114,9 +88,10 @@ func getGKECluster(ctx context.Context, client *container.ClusterManagerClient, 
 }
 
 var (
-	errNilCluster       = errors.New("cluster is nil")
-	errEndpointDisabled = errors.New("no accessible control plane endpoint enabled")
-	errNoEndpointFound  = errors.New("no accessible control plane endpoint found")
+	errNilCluster            = errors.New("cluster is nil")
+	errEndpointDisabled      = errors.New("no accessible control plane endpoint enabled")
+	errNoEndpointFound       = errors.New("no accessible control plane endpoint found")
+	errInvalidKubeconfigFlag = errors.New("invalid kubeconfig flags")
 )
 
 type endpointKind int
@@ -200,18 +175,102 @@ func resolveIPEndpoint(cluster *containerpb.Cluster, publicEnabled bool, publicE
 	return clusterEndpoint{}, fmt.Errorf("%w for cluster %q", errNoEndpointFound, cluster.GetName())
 }
 
-func buildK8sRESTConfig(cluster *containerpb.Cluster, kubeconfigPath string, warnOut io.Writer) (*rest.Config, error) {
-	if kubeconfigPath != "" {
-		config, err := clientcmd.BuildConfigFromFlags("", kubeconfigPath)
+type kubeconfigOptions struct {
+	useLocal     bool
+	context      string
+	project      string
+	location     string
+	cluster      string
+	loadingRules *clientcmd.ClientConfigLoadingRules
+}
+
+func normalizeEndpointHost(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !strings.Contains(s, "://") {
+		s = "https://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return strings.TrimRight(strings.ToLower(strings.TrimSpace(raw)), "/")
+	}
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port != "" && !((u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80")) {
+		host = host + ":" + port
+	}
+	path := strings.TrimRight(u.Path, "/")
+	return host + path
+}
+
+func clusterKnownEndpoints(cluster *containerpb.Cluster) []string {
+	if cluster == nil {
+		return nil
+	}
+	candidates := []string{
+		cluster.GetControlPlaneEndpointsConfig().GetDnsEndpointConfig().GetEndpoint(),
+		cluster.GetControlPlaneEndpointsConfig().GetIpEndpointsConfig().GetPublicEndpoint(),
+		cluster.GetControlPlaneEndpointsConfig().GetIpEndpointsConfig().GetPrivateEndpoint(),
+		cluster.GetPrivateClusterConfig().GetPublicEndpoint(),
+		cluster.GetPrivateClusterConfig().GetPrivateEndpoint(),
+		cluster.GetEndpoint(),
+	}
+	var endpoints []string
+	for _, ep := range candidates {
+		if norm := normalizeEndpointHost(ep); norm != "" {
+			endpoints = append(endpoints, norm)
+		}
+	}
+	return endpoints
+}
+
+func hostMatchesCluster(host string, cluster *containerpb.Cluster) bool {
+	known := clusterKnownEndpoints(cluster)
+	if len(known) == 0 {
+		return true
+	}
+	normHost := normalizeEndpointHost(host)
+	for _, ep := range known {
+		if normHost == ep {
+			return true
+		}
+	}
+	return false
+}
+
+func buildK8sRESTConfig(cluster *containerpb.Cluster, kubeOpts kubeconfigOptions, warnOut io.Writer) (*rest.Config, error) {
+	if warnOut == nil {
+		warnOut = os.Stderr
+	}
+
+	if !kubeOpts.useLocal && kubeOpts.context != "" {
+		return nil, fmt.Errorf("%w: --context requires --local-kubeconfig", errInvalidKubeconfigFlag)
+	}
+
+	if kubeOpts.useLocal {
+		loadingRules := kubeOpts.loadingRules
+		if loadingRules == nil {
+			loadingRules = clientcmd.NewDefaultClientConfigLoadingRules()
+		}
+		targetContext := kubeOpts.context
+		if targetContext == "" && kubeOpts.project != "" && kubeOpts.location != "" && kubeOpts.cluster != "" {
+			targetContext = fmt.Sprintf("gke_%s_%s_%s", kubeOpts.project, kubeOpts.location, kubeOpts.cluster)
+		}
+		overrides := &clientcmd.ConfigOverrides{CurrentContext: targetContext}
+		config, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, overrides).ClientConfig()
 		if err != nil {
-			return nil, fmt.Errorf("building config from kubeconfig: %w", err)
+			if targetContext != "" {
+				return nil, fmt.Errorf("building config from local kubeconfig (context %q; pass --context to select a different context): %w", targetContext, err)
+			}
+			return nil, fmt.Errorf("building config from local kubeconfig: %w", err)
+		}
+		if !hostMatchesCluster(config.Host, cluster) {
+			fmt.Fprintf(warnOut, "⚠️  Warning: local kubeconfig context %q points to %q, which does not match any control plane endpoint for GKE cluster %q; verify it targets the same cluster as --project/--location/--cluster.\n", targetContext, config.Host, cluster.GetName())
 		}
 		config.UserAgent = userAgent()
 		return config, nil
-	}
-
-	if warnOut == nil {
-		warnOut = os.Stderr
 	}
 
 	ep, err := resolveEndpoint(cluster)
@@ -252,7 +311,13 @@ func buildK8sRESTConfig(cluster *containerpb.Cluster, kubeconfigPath string, war
 
 // getK8sClientset creates a Kubernetes clientset from GKE cluster data.
 func getK8sClientset(cluster *containerpb.Cluster) (*kubernetes.Clientset, error) {
-	config, err := buildK8sRESTConfig(cluster, kubeconfigpath, os.Stderr)
+	config, err := buildK8sRESTConfig(cluster, kubeconfigOptions{
+		useLocal: useLocalKubeconfig,
+		context:  kubeContext,
+		project:  projectID,
+		location: location,
+		cluster:  clusterName,
+	}, os.Stderr)
 	if err != nil {
 		return nil, err
 	}
@@ -266,7 +331,7 @@ func getK8sClientset(cluster *containerpb.Cluster) (*kubernetes.Clientset, error
 // gcpIAMPolicyReader fetches IAM policies for GCP projects and service accounts.
 type gcpIAMPolicyReader interface {
 	ProjectIAMPolicy(ctx context.Context, project string) (*iampb.Policy, error)
-	GSAIAMPolicy(ctx context.Context, resource string) (*cloudiam.Policy, error)
+	GSAIAMPolicy(ctx context.Context, resource string) (*iampb.Policy, error)
 }
 
 type liveGCPIAMPolicyReader struct{}
@@ -280,19 +345,32 @@ func (liveGCPIAMPolicyReader) ProjectIAMPolicy(ctx context.Context, project stri
 
 	return projectsClient.GetIamPolicy(ctx, &iampb.GetIamPolicyRequest{
 		Resource: "projects/" + project,
+		Options: &iampb.GetPolicyOptions{
+			RequestedPolicyVersion: 3,
+		},
 	})
 }
 
-func (liveGCPIAMPolicyReader) GSAIAMPolicy(ctx context.Context, resource string) (*cloudiam.Policy, error) {
+func (liveGCPIAMPolicyReader) GSAIAMPolicy(ctx context.Context, resource string) (*iampb.Policy, error) {
 	iamClient, err := iam.NewIamClient(ctx, clientOptions()...)
 	if err != nil {
 		return nil, fmt.Errorf("creating IAM client: %w", err)
 	}
 	defer iamClient.Close()
 
-	return iamClient.GetIamPolicy(ctx, &iampb.GetIamPolicyRequest{
+	policy, err := iamClient.GetIamPolicy(ctx, &iampb.GetIamPolicyRequest{
 		Resource: resource,
+		Options: &iampb.GetPolicyOptions{
+			RequestedPolicyVersion: 3,
+		},
 	})
+	if err != nil {
+		return nil, err
+	}
+	if policy == nil {
+		return nil, nil
+	}
+	return policy.InternalProto, nil
 }
 
 type ksaTarget struct {
@@ -307,10 +385,67 @@ type ksaChecker struct {
 	out       io.Writer
 }
 
+type iamBindingMatch struct {
+	member      string
+	conditional bool
+}
+
+// matchesKSAPrincipal reports whether an IAM policy member refers to the given
+// Kubernetes Service Account under the cluster's Workload Identity pool.
+// It rejects deleted: members and prefix-only matches (e.g. sa/app vs sa/app-other).
+func matchesKSAPrincipal(member, workloadPool, namespace, name string) bool {
+	if workloadPool == "" || namespace == "" || name == "" {
+		return false
+	}
+	if member == fmt.Sprintf("serviceAccount:%s[%s/%s]", workloadPool, namespace, name) {
+		return true
+	}
+	if strings.HasPrefix(member, "principal://") {
+		suffix := fmt.Sprintf("/locations/global/workloadIdentityPools/%s/subject/ns/%s/sa/%s", workloadPool, namespace, name)
+		return strings.HasSuffix(member, suffix)
+	}
+	if strings.HasPrefix(member, "principalSet://") {
+		nsSuffix := fmt.Sprintf("/locations/global/workloadIdentityPools/%s/namespace/%s", workloadPool, namespace)
+		poolSuffix := fmt.Sprintf("/locations/global/workloadIdentityPools/%s/*", workloadPool)
+		return strings.HasSuffix(member, nsSuffix) || strings.HasSuffix(member, poolSuffix)
+	}
+	return false
+}
+
+// findMatchingBinding searches policy bindings for a member matching the KSA principal.
+// If role is non-empty, only bindings with that exact role are considered.
+// An unconditional binding match is preferred over a conditional one.
+func findMatchingBinding(policy *iampb.Policy, role, workloadPool, namespace, name string) (iamBindingMatch, bool) {
+	if policy == nil {
+		return iamBindingMatch{}, false
+	}
+	var condMatch iamBindingMatch
+	var hasCondMatch bool
+	for _, binding := range policy.GetBindings() {
+		if role != "" && binding.GetRole() != role {
+			continue
+		}
+		isCond := binding.GetCondition() != nil && binding.GetCondition().GetExpression() != ""
+		for _, m := range binding.GetMembers() {
+			if !matchesKSAPrincipal(m, workloadPool, namespace, name) {
+				continue
+			}
+			if !isCond {
+				return iamBindingMatch{member: m, conditional: false}, true
+			}
+			if !hasCondMatch {
+				condMatch = iamBindingMatch{member: m, conditional: true}
+				hasCondMatch = true
+			}
+		}
+	}
+	return condMatch, hasCondMatch
+}
+
 // performKsaCheck carries out the actual validation for a given KSA.
-func performKsaCheck(ctx context.Context, ksaNamespace, ksaName string, cluster *containerpb.Cluster, clientset kubernetes.Interface) error {
+func performKsaCheck(ctx context.Context, project, ksaNamespace, ksaName string, cluster *containerpb.Cluster, clientset kubernetes.Interface) error {
 	checker := ksaChecker{
-		projectID: projectID,
+		projectID: project,
 		clientset: clientset,
 		iam:       liveGCPIAMPolicyReader{},
 		out:       os.Stdout,
@@ -349,7 +484,6 @@ func (c *ksaChecker) check(ctx context.Context, target ksaTarget, cluster *conta
 	gsaEmail, ok := ksa.Annotations[gsaAnnotation]
 
 	legacySyntax := fmt.Sprintf("serviceAccount:%s[%s/%s]", workloadPool, target.namespace, target.name)
-	principalSchema := fmt.Sprintf("%s/subject/ns/%s/sa/%s", workloadPool, target.namespace, target.name)
 
 	// 3. Check IAM binding
 
@@ -363,40 +497,29 @@ func (c *ksaChecker) check(ctx context.Context, target ksaTarget, cluster *conta
 			return fmt.Errorf("getting IAM policy for project %q: %w", c.projectID, err)
 		}
 
-		foundMember := ""
-		for _, binding := range policy.Bindings {
-			for _, m := range binding.Members {
-				if strings.Contains(m, principalSchema) || strings.Contains(m, legacySyntax) {
-					foundMember = m
-					break
-				}
-			}
-			if foundMember != "" {
-				break
-			}
-		}
-
-		if foundMember == "" {
-			fmt.Fprintf(out, "   ❌ No direct IAM bindings found for KSA principal at the project level ('%s').\n", c.projectID)
-			fmt.Fprintln(out, "   ℹ️  This is not necessarily an error if the principal is assigned role directly on the product.")
+		match, found := findMatchingBinding(policy, "", workloadPool, target.namespace, target.name)
+		if !found {
+			fmt.Fprintf(out, "   ⚠️  No direct IAM bindings found for KSA principal at the project level ('%s').\n", c.projectID)
+			fmt.Fprintln(out, "   ℹ️  This is not necessarily an error if the principal is assigned roles directly on a resource or inherited from a folder/organization.")
 			fmt.Fprintln(out, "   ℹ️  If your workload needs permissions at the project level, you should either:")
-			fmt.Fprintln(out, "	  1. Grant IAM roles directly to the KSA principal on the project level (recommended).\n		The principal syntax could be found at https://cloud.google.com/kubernetes-engine/docs/concepts/workload-identity#kubernetes-resources-iam-policies")
-			fmt.Fprintf(out, "	  2. Annotate the KSA '%s/%s' to impersonate a GSA.\n", target.namespace, target.name)
-
+			fmt.Fprintln(out, "      1. Grant IAM roles directly to the KSA principal on the project level (recommended).\n         See https://cloud.google.com/kubernetes-engine/docs/concepts/workload-identity#kubernetes-resources-iam-policies")
+			fmt.Fprintf(out, "      2. Annotate the KSA '%s/%s' to impersonate a GSA.\n", target.namespace, target.name)
 		} else {
-			fmt.Fprintf(out, "   ✅ Found direct IAM bindings for KSA principal '%s' at the project level.\n", foundMember)
+			if match.conditional {
+				fmt.Fprintf(out, "   ✅ Found conditional direct IAM binding for KSA principal '%s' at the project level (verify that the IAM condition allows this workload).\n", match.member)
+			} else {
+				fmt.Fprintf(out, "   ✅ Found direct IAM bindings for KSA principal '%s' at the project level.\n", match.member)
+			}
 			fmt.Fprintln(out, "\n🎉 Checks passed! The KSA has direct IAM role bindings at the project level.")
 			fmt.Fprintln(out, "   Please ensure these roles provide the necessary permissions for your workload to function.")
 		}
 	} else {
-
 		fmt.Fprintf(out, "   ✅ KSA is annotated with GSA: %s\n", gsaEmail)
 
 		fmt.Fprintf(out, "\n3. Checking IAM binding for GSA '%s'...\n", gsaEmail)
 
 		gsaResource, gsaProject := serviceAccountResource(gsaEmail)
 		iamPolicy, err := c.iam.GSAIAMPolicy(ctx, gsaResource)
-
 		if err != nil {
 			return formatGSAIAMPolicyError(gsaIAMPolicyErrContext{
 				gsaEmail:       gsaEmail,
@@ -406,12 +529,18 @@ func (c *ksaChecker) check(ctx context.Context, target ksaTarget, cluster *conta
 			}, err)
 		}
 
-		bindingFound := iamPolicy.HasRole(legacySyntax, "roles/iam.workloadIdentityUser")
-
-		if !bindingFound {
-			return fmt.Errorf("IAM binding not found. Run the following command to fix:\n\ngcloud iam service-accounts add-iam-policy-binding %s \\\n  --role=roles/iam.workloadIdentityUser \\\n  --member=\"%s\"", gsaEmail, legacySyntax)
+		match, found := findMatchingBinding(iamPolicy, "roles/iam.workloadIdentityUser", workloadPool, target.namespace, target.name)
+		if !found {
+			fmt.Fprintf(out, "   ⚠️  No direct IAM binding found on GSA '%s' granting 'roles/iam.workloadIdentityUser' to KSA '%s/%s'.\n", gsaEmail, target.namespace, target.name)
+			fmt.Fprintln(out, "   ℹ️  This may still work if 'roles/iam.workloadIdentityUser' is granted at the project, folder, or organization level, or via a group.")
+			fmt.Fprintf(out, "   ℹ️  If not granted at a higher level, run the following command to add a direct binding:\n\ngcloud iam service-accounts add-iam-policy-binding %s \\\n  --role=roles/iam.workloadIdentityUser \\\n  --member=\"%s\"\n", gsaEmail, legacySyntax)
+			return nil
 		}
-		fmt.Fprintf(out, "   ✅ Found IAM binding for member '%s' with role roles/iam.workloadIdentityUser\n", legacySyntax)
+		if match.conditional {
+			fmt.Fprintf(out, "   ✅ Found conditional IAM binding for member '%s' with role roles/iam.workloadIdentityUser (verify that the IAM condition allows this workload)\n", match.member)
+		} else {
+			fmt.Fprintf(out, "   ✅ Found IAM binding for member '%s' with role roles/iam.workloadIdentityUser\n", match.member)
+		}
 
 		fmt.Fprintln(out, "-------------------------------------------------------------")
 		fmt.Fprintln(out, "🎉 All checks passed! Your Workload Identity setup seems correct for this KSA.")
@@ -459,40 +588,18 @@ func formatGSAIAMPolicyError(info gsaIAMPolicyErrContext, err error) error {
 }
 
 func tokenFromConfig() oauth2.TokenSource {
-	if accessToken == "" {
+	token := os.Getenv(accessTokenEnvVar)
+	if token == "" {
 		return nil
 	}
 	return oauth2.StaticTokenSource(&oauth2.Token{
-		AccessToken: accessToken,
+		AccessToken: token,
 	})
-}
-
-type inspectionTokenCreds struct {
-	token string
-}
-
-func (c inspectionTokenCreds) GetRequestMetadata(ctx context.Context, uri ...string) (map[string]string, error) {
-	if c.token == "" {
-		return nil, nil
-	}
-	return map[string]string{
-		"x-goog-iam-authorization-token": c.token,
-	}, nil
-}
-
-func (inspectionTokenCreds) RequireTransportSecurity() bool {
-	return true
 }
 
 func clientOptions() []option.ClientOption {
 	clientOpts := []option.ClientOption{
 		option.WithUserAgent(userAgent()),
-	}
-
-	if inspectionToken != "" {
-		clientOpts = append(clientOpts, option.WithGRPCDialOption(grpc.WithPerRPCCredentials(inspectionTokenCreds{
-			token: inspectionToken,
-		})))
 	}
 
 	if ts := tokenFromConfig(); ts != nil {

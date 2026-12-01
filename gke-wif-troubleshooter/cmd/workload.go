@@ -40,6 +40,7 @@ var (
 	workloadNamespace          string
 	workloadType               string
 	errUnsupportedWorkloadType = errors.New("unsupported workload type")
+	errHostNetworkEnabled      = errors.New("workload or pod uses hostNetwork: true")
 	errMetadataServerDisabled  = errors.New("node does not have GKE Metadata Server enabled")
 )
 
@@ -47,13 +48,12 @@ var (
 var workloadCmd = &cobra.Command{
 	Use:   "workload <workload-name>",
 	Short: "Checks the Workload Identity configuration for a given Kubernetes workload.",
-	Long: `Analyzes a Kubernetes workload (e.g., Pod, Deployment, StatefulSet, CronJob) to verify its Workload Identity setup.
+	Long: `Analyzes a Kubernetes workload (e.g., Pod, Deployment, StatefulSet, DaemonSet, Job, CronJob) to verify its Workload Identity setup.
 
-	It performs the following checks:
-		- Identifies the Kubernetes Service Account (KSA) used by the workload and then performs all the necessary checks on that KSA.
-		- Verifies that the workload's pod(s) are running on node(s) with GKE Metadata Server enabled (skipped for Autopilot clusters).
-		- Checks for known configuration issues
-		`,
+It performs the following checks:
+  - Identifies the Kubernetes Service Account (KSA) used by the workload and performs all KSA and IAM checks.
+  - Verifies that the workload and its pod(s) do not enable hostNetwork (pods with hostNetwork: true cannot use Workload Identity Federation).
+  - Verifies that the workload's pod(s) are running on node(s) with GKE Metadata Server enabled (skipped for Autopilot clusters).`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cmd.SilenceUsage = true
@@ -88,7 +88,7 @@ var workloadCmd = &cobra.Command{
 		fmt.Printf("ℹ️ Workload %q in namespace %q is using Kubernetes Service Account %q.\n\n", workload.name, workload.namespace, workload.serviceAccountName)
 
 		var errs []error
-		if err := performKsaCheck(ctx, workload.namespace, workload.serviceAccountName, cluster, clientset); err != nil {
+		if err := performKsaCheck(ctx, projectID, workload.namespace, workload.serviceAccountName, cluster, clientset); err != nil {
 			errs = append(errs, fmt.Errorf("checking KSA %q: %w", workload.serviceAccountName, err))
 		}
 
@@ -97,8 +97,8 @@ var workloadCmd = &cobra.Command{
 				clientset: clientset,
 				out:       os.Stdout,
 			}
-			if err := checker.checkMetadataServer(ctx, cluster, workload); err != nil {
-				errs = append(errs, fmt.Errorf("checking node GKE Metadata Server: %w", err))
+			if err := checker.checkWorkload(ctx, cluster, workload); err != nil {
+				errs = append(errs, err)
 			}
 		}
 
@@ -113,13 +113,14 @@ type workloadTarget struct {
 }
 
 type workloadDetails struct {
-	kind               string
-	namespace          string
-	name               string
-	uid                types.UID
-	selector           *metav1.LabelSelector
-	serviceAccountName string
-	pod                *corev1.Pod
+	kind                string
+	namespace           string
+	name                string
+	uid                 types.UID
+	selector            *metav1.LabelSelector
+	serviceAccountName  string
+	templateHostNetwork bool
+	pod                 *corev1.Pod
 }
 
 func fetchWorkload(ctx context.Context, clientset kubernetes.Interface, target workloadTarget) (workloadDetails, error) {
@@ -138,6 +139,7 @@ func fetchWorkload(ctx context.Context, clientset kubernetes.Interface, target w
 			details.uid = w.UID
 			details.selector = w.Spec.Selector
 			details.serviceAccountName = w.Spec.Template.Spec.ServiceAccountName
+			details.templateHostNetwork = w.Spec.Template.Spec.HostNetwork
 		}
 	case "statefulset", "sts":
 		var w *appsv1.StatefulSet
@@ -147,6 +149,7 @@ func fetchWorkload(ctx context.Context, clientset kubernetes.Interface, target w
 			details.uid = w.UID
 			details.selector = w.Spec.Selector
 			details.serviceAccountName = w.Spec.Template.Spec.ServiceAccountName
+			details.templateHostNetwork = w.Spec.Template.Spec.HostNetwork
 		}
 	case "daemonset", "ds":
 		var w *appsv1.DaemonSet
@@ -156,6 +159,7 @@ func fetchWorkload(ctx context.Context, clientset kubernetes.Interface, target w
 			details.uid = w.UID
 			details.selector = w.Spec.Selector
 			details.serviceAccountName = w.Spec.Template.Spec.ServiceAccountName
+			details.templateHostNetwork = w.Spec.Template.Spec.HostNetwork
 		}
 	case "job":
 		var w *batchv1.Job
@@ -165,6 +169,7 @@ func fetchWorkload(ctx context.Context, clientset kubernetes.Interface, target w
 			details.uid = w.UID
 			details.selector = w.Spec.Selector
 			details.serviceAccountName = w.Spec.Template.Spec.ServiceAccountName
+			details.templateHostNetwork = w.Spec.Template.Spec.HostNetwork
 		}
 	case "cronjob", "cj":
 		var w *batchv1.CronJob
@@ -173,6 +178,7 @@ func fetchWorkload(ctx context.Context, clientset kubernetes.Interface, target w
 			details.kind = "CronJob"
 			details.uid = w.UID
 			details.serviceAccountName = w.Spec.JobTemplate.Spec.Template.Spec.ServiceAccountName
+			details.templateHostNetwork = w.Spec.JobTemplate.Spec.Template.Spec.HostNetwork
 		}
 	case "pod", "po":
 		var p *corev1.Pod
@@ -181,6 +187,7 @@ func fetchWorkload(ctx context.Context, clientset kubernetes.Interface, target w
 			details.kind = "Pod"
 			details.uid = p.UID
 			details.serviceAccountName = p.Spec.ServiceAccountName
+			details.templateHostNetwork = p.Spec.HostNetwork
 			details.pod = p
 		}
 	default:
@@ -215,23 +222,114 @@ type ownerTarget struct {
 	uid  types.UID
 }
 
-func (c *workloadNodeChecker) checkMetadataServer(ctx context.Context, cluster *containerpb.Cluster, workload workloadDetails) error {
+func (c *workloadNodeChecker) checkWorkload(ctx context.Context, cluster *containerpb.Cluster, workload workloadDetails) error {
+	pods, err := c.pods(ctx, workload)
+	if err != nil {
+		return fmt.Errorf("listing pods for %s %q: %w", strings.ToLower(workload.kind), workload.name, err)
+	}
+
+	var errs []error
+	if err := c.checkHostNetworkPods(workload, pods); err != nil {
+		errs = append(errs, fmt.Errorf("checking pod hostNetwork configuration: %w", err))
+	}
+	if err := c.checkMetadataServerPods(ctx, cluster, workload, pods); err != nil {
+		errs = append(errs, fmt.Errorf("checking node GKE Metadata Server: %w", err))
+	}
+	return errors.Join(errs...)
+}
+
+func (c *workloadNodeChecker) checkHostNetwork(ctx context.Context, workload workloadDetails) error {
+	pods, err := c.pods(ctx, workload)
+	if err != nil {
+		return err
+	}
+	return c.checkHostNetworkPods(workload, pods)
+}
+
+func (c *workloadNodeChecker) checkHostNetworkPods(workload workloadDetails, pods []corev1.Pod) error {
 	out := c.out
 	if out == nil {
 		out = os.Stdout
 	}
 
-	fmt.Fprintf(out, "\n4. Checking GKE Metadata Server on node(s) for %s %q in namespace %q...\n", workload.kind, workload.name, workload.namespace)
+	fmt.Fprintf(out, "\n4. Checking pod configuration (hostNetwork) for %s %q in namespace %q...\n", workload.kind, workload.name, workload.namespace)
+
+	if workload.kind == "Pod" {
+		if workload.templateHostNetwork {
+			return fmt.Errorf(
+				"%w: Pod %q in namespace %q has hostNetwork: true. Pods using the host network bypass the GKE Metadata Server and cannot use Workload Identity Federation.\n\n"+
+					"Recommended action:\n"+
+					"  Set hostNetwork: false in your pod spec.",
+				errHostNetworkEnabled, workload.name, workload.namespace,
+			)
+		}
+		fmt.Fprintf(out, "   ✅ Pod %q does not use hostNetwork: true.\n", workload.name)
+		return nil
+	}
+
+	var hostNetPods []string
+	activePods := 0
+	for _, pod := range pods {
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		activePods++
+		if pod.Spec.HostNetwork {
+			hostNetPods = append(hostNetPods, pod.Name)
+		}
+	}
+
+	if workload.templateHostNetwork || len(hostNetPods) > 0 {
+		slices.Sort(hostNetPods)
+		var detail string
+		switch {
+		case workload.templateHostNetwork && len(hostNetPods) > 0:
+			detail = fmt.Sprintf("%s %q in namespace %q has hostNetwork: true in its pod template (affecting pod(s): %s)", workload.kind, workload.name, workload.namespace, strings.Join(hostNetPods, ", "))
+		case workload.templateHostNetwork:
+			detail = fmt.Sprintf("%s %q in namespace %q has hostNetwork: true in its pod template", workload.kind, workload.name, workload.namespace)
+		default:
+			detail = fmt.Sprintf("%s %q in namespace %q has active pod(s) with hostNetwork: true: %s", workload.kind, workload.name, workload.namespace, strings.Join(hostNetPods, ", "))
+		}
+		return fmt.Errorf(
+			"%w: %s. Pods using the host network bypass the GKE Metadata Server and cannot use Workload Identity Federation.\n\n"+
+				"Recommended action:\n"+
+				"  Set hostNetwork: false in your workload's pod spec and roll out new pods.",
+			errHostNetworkEnabled, detail,
+		)
+	}
+
+	if activePods > 0 {
+		fmt.Fprintf(out, "   ✅ Workload pod spec and %d checked pod(s) do not use hostNetwork: true.\n", activePods)
+	} else {
+		fmt.Fprintln(out, "   ✅ Workload pod spec does not use hostNetwork: true.")
+	}
+	return nil
+}
+
+func (c *workloadNodeChecker) checkMetadataServer(ctx context.Context, cluster *containerpb.Cluster, workload workloadDetails) error {
+	if cluster.GetAutopilot().GetEnabled() {
+		return c.checkMetadataServerPods(ctx, cluster, workload, nil)
+	}
+	pods, err := c.pods(ctx, workload)
+	if err != nil {
+		return err
+	}
+	return c.checkMetadataServerPods(ctx, cluster, workload, pods)
+}
+
+func (c *workloadNodeChecker) checkMetadataServerPods(ctx context.Context, cluster *containerpb.Cluster, workload workloadDetails, pods []corev1.Pod) error {
+	out := c.out
+	if out == nil {
+		out = os.Stdout
+	}
+
+	fmt.Fprintf(out, "\n5. Checking GKE Metadata Server on node(s) for %s %q in namespace %q...\n", workload.kind, workload.name, workload.namespace)
 
 	if cluster.GetAutopilot().GetEnabled() {
 		fmt.Fprintf(out, "   ℹ️  Skipping node GKE Metadata Server check: cluster %q is an Autopilot cluster (GKE Metadata Server is enabled by default).\n", cluster.GetName())
 		return nil
 	}
 
-	pods, err := c.pods(ctx, workload)
-	if err != nil {
-		return err
-	}
 	if len(pods) == 0 {
 		fmt.Fprintf(out, "   ℹ️  No pods found for %s %q in namespace %q; skipping node GKE Metadata Server check.\n", workload.kind, workload.name, workload.namespace)
 		return nil
@@ -318,7 +416,7 @@ func (c *workloadNodeChecker) pods(ctx context.Context, workload workloadDetails
 		if err != nil {
 			return nil, fmt.Errorf("building selector for deployment %q: %w", workload.name, err)
 		}
-		rsList, err := c.clientset.AppsV1().ReplicaSets(workload.namespace).List(ctx, metav1.ListOptions{})
+		rsList, err := c.clientset.AppsV1().ReplicaSets(workload.namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
 		if err != nil {
 			return nil, fmt.Errorf("listing replicasets for deployment %q in namespace %q: %w", workload.name, workload.namespace, err)
 		}
@@ -351,20 +449,42 @@ func (c *workloadNodeChecker) pods(ctx context.Context, workload workloadDetails
 		if err != nil {
 			return nil, fmt.Errorf("listing jobs for cronjob %q in namespace %q: %w", workload.name, workload.namespace, err)
 		}
-		var ownedJobs []ownerTarget
+		type ownedJob struct {
+			owner    ownerTarget
+			selector *metav1.LabelSelector
+		}
+		var ownedJobs []ownedJob
 		for _, job := range jobList.Items {
 			if isOwnedBy(job.OwnerReferences, "CronJob", workload.name, workload.uid) {
-				ownedJobs = append(ownedJobs, ownerTarget{kind: "Job", name: job.Name, uid: job.UID})
+				ownedJobs = append(ownedJobs, ownedJob{
+					owner:    ownerTarget{kind: "Job", name: job.Name, uid: job.UID},
+					selector: job.Spec.Selector,
+				})
 			}
 		}
 		if len(ownedJobs) == 0 {
 			return nil, nil
 		}
-		podList, err := c.clientset.CoreV1().Pods(workload.namespace).List(ctx, metav1.ListOptions{})
-		if err != nil {
-			return nil, fmt.Errorf("listing pods for cronjob %q in namespace %q: %w", workload.name, workload.namespace, err)
+		var pods []corev1.Pod
+		for _, job := range ownedJobs {
+			selector, err := labelSelectorString(job.selector)
+			if err != nil {
+				return nil, fmt.Errorf("building selector for job %q (cronjob %q): %w", job.owner.name, workload.name, err)
+			}
+			if selector == "" {
+				if job.owner.uid != "" {
+					selector = "batch.kubernetes.io/controller-uid=" + string(job.owner.uid)
+				} else {
+					selector = "job-name=" + job.owner.name
+				}
+			}
+			podList, err := c.clientset.CoreV1().Pods(workload.namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
+			if err != nil {
+				return nil, fmt.Errorf("listing pods for job %q (cronjob %q) in namespace %q: %w", job.owner.name, workload.name, workload.namespace, err)
+			}
+			pods = append(pods, filterPodsByOwners(podList.Items, []ownerTarget{job.owner})...)
 		}
-		return filterPodsByOwners(podList.Items, ownedJobs), nil
+		return pods, nil
 	default:
 		return nil, fmt.Errorf("%w %q", errUnsupportedWorkloadType, workload.kind)
 	}

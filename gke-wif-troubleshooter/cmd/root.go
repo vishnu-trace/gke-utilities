@@ -25,13 +25,12 @@ import (
 )
 
 const (
-	userAgentProduct = "gke-wif-troubleshooter"
-	defaultVersion   = "v0.1.0"
+	userAgentProduct  = "gke-wif-troubleshooter"
+	defaultVersion    = "v0.1.0"
+	accessTokenEnvVar = "GKE_WIF_TROUBLESHOOTER_ACCESS_TOKEN"
 )
 
 var (
-	accessToken     string
-	inspectionToken string
 	// version can be overridden at build time via:
 	// -ldflags "-X github.com/GoogleCloudPlatform/gke-utilities/gke-wif-troubleshooter/cmd.version=v0.1.0"
 	version = defaultVersion
@@ -105,6 +104,4 @@ func userAgent() string {
 
 func init() {
 	rootCmd.Version = appVersion()
-	accessToken = os.Getenv("ACCESS_TOKEN")
-	inspectionToken = os.Getenv("INSPECTION_TOKEN")
 }

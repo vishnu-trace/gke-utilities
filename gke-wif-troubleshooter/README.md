@@ -40,7 +40,14 @@ All `check` subcommands require the GKE cluster details:
 *   `--project`: Your GCP Project ID.
 *   `--location`: The region or zone of your GKE cluster.
 *   `--cluster`: The name of your GKE cluster.
-*   `--local-kubeconfig` *(optional)*: Use `~/.kube/config` instead of building a cluster client from the GKE API response.
+*   `--local-kubeconfig` *(optional)*: Use your local kubeconfig (`$KUBECONFIG` or `~/.kube/config`) instead of building a cluster client from the GKE API response. Defaults to context `gke_<project>_<location>_<cluster>`.
+*   `--context` *(optional)*: Kubeconfig context name to use with `--local-kubeconfig` (overrides the default `gke_<project>_<location>_<cluster>` context).
+
+### Authentication & Environment Variables
+
+By default, Google Cloud API calls use Application Default Credentials (ADC), and Kubernetes API calls authenticate via `gke-gcloud-auth-plugin` (unless `--local-kubeconfig` is set).
+
+*   `GKE_WIF_TROUBLESHOOTER_ACCESS_TOKEN` *(optional)*: Static OAuth 2.0 access token used to authenticate Google Cloud API clients (GKE, Resource Manager, and IAM) instead of ADC. Note that this only applies to Google Cloud API clients; the Kubernetes client still authenticates via `gke-gcloud-auth-plugin` (or your local kubeconfig when `--local-kubeconfig` is specified).
 
 ### Check a Kubernetes Service Account (KSA)
 
@@ -102,10 +109,13 @@ The troubleshooter performs a series of validations:
     *   Checks for the `iam.gke.io/gcp-service-account` annotation, which links the KSA to a Google Service Account (GSA).
 
 3.  **IAM Bindings:**
-    *   **If the KSA is annotated:** Verifies that the GSA has an IAM policy binding with the `roles/iam.workloadIdentityUser` role for the KSA's principal.
-    *   **If the KSA is NOT annotated:** Checks if the KSA's principal has been granted IAM roles directly at the project level.
+    *   **If the KSA is annotated:** Checks the GSA's IAM policy (policy version 3, including conditional bindings) for `roles/iam.workloadIdentityUser` granted to the KSA's `serviceAccount:`, `principal://`, or `principalSet://` principal. If no direct binding is found on the GSA, prints a warning noting it may be inherited from a project, folder, or organization policy or granted via a group.
+    *   **If the KSA is NOT annotated:** Checks if the KSA's principal has been granted IAM roles directly at the project level (printing a warning if none are found, since roles may be granted directly on a resource or inherited from a folder/organization).
 
-4.  **Node GKE Metadata Server (`check workload` on Standard Clusters):**
+4.  **Pod Configuration (`check workload`):**
+    *   Verifies that neither the workload's pod template nor its active pods set `hostNetwork: true`, since pods using the host network bypass the GKE Metadata Server and cannot use Workload Identity Federation.
+
+5.  **Node GKE Metadata Server (`check workload` on Standard Clusters):**
     *   Inspects all pods belonging to the workload (or the specified pod) and verifies that each scheduled node has the `iam.gke.io/gke-metadata-server-enabled: "true"` label.
     *   Skipped automatically for GKE Autopilot clusters.
 
